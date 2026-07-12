@@ -13,10 +13,13 @@ succeeds and we can assert on the repaired arguments deterministically.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from fastmcp import Client
 
 from skyvern.cli.mcp_tools import mcp
+from skyvern.cli.mcp_tools.arg_repair import repair_tool_arguments
 
 
 async def _call(tool_name: str, arguments: dict) -> object:
@@ -65,4 +68,234 @@ async def test_non_object_raw_arguments_is_not_masked() -> None:
 async def test_json_array_string_raw_arguments_is_not_masked() -> None:
     # A JSON-*array* string is not an object payload; it must still error.
     res = await _call("skyvern_block_schema", {"raw_arguments": '["navigation"]'})
+    assert res.is_error is True
+
+
+def test_oversized_raw_arguments_string_not_parsed() -> None:
+    # An unbounded raw_arguments string is never parsed before validation.
+    huge = '{"block_type":"' + "n" * 60000 + '"}'
+    args = {"raw_arguments": huge}
+    repair_tool_arguments("skyvern_block_schema", args)
+    assert args == {"raw_arguments": huge}
+
+
+# --- mechanism (b): parameter_keys str -> list (SKY-12048 / SKY-12049) ---
+
+
+def test_parameter_keys_json_list_string_parsed() -> None:
+    args = {"code": "value = 1\n", "parameter_keys": '["a", "b"]'}
+    repair_tool_arguments("skyvern_code_block_lint", args)
+    assert args["parameter_keys"] == ["a", "b"]
+
+
+def test_parameter_keys_python_repr_list_string_parsed() -> None:
+    args = {"parameter_keys": "['a', 'b']"}
+    repair_tool_arguments("skyvern_code_block_lint", args)
+    assert args["parameter_keys"] == ["a", "b"]
+
+
+def test_parameter_keys_bare_string_wrapped() -> None:
+    args = {"parameter_keys": "only_key"}
+    repair_tool_arguments("skyvern_code_block_lint", args)
+    assert args["parameter_keys"] == ["only_key"]
+
+
+def test_parameter_keys_real_list_untouched() -> None:
+    args = {"parameter_keys": ["a", "b"]}
+    repair_tool_arguments("skyvern_code_block_lint", args)
+    assert args["parameter_keys"] == ["a", "b"]
+
+
+def test_parameter_keys_non_string_scalar_not_masked() -> None:
+    # An int is genuinely malformed; leave it so pydantic still rejects it.
+    args = {"parameter_keys": 5}
+    repair_tool_arguments("skyvern_code_block_lint", args)
+    assert args["parameter_keys"] == 5
+
+
+def test_parameter_keys_nested_list_not_masked() -> None:
+    # A list whose elements are not strings must NOT be str()-flattened into
+    # phantom keys — leave the raw value so it still errors at validation.
+    args = {"parameter_keys": '[["a", "b"]]'}
+    repair_tool_arguments("skyvern_code_block_lint", args)
+    assert args["parameter_keys"] == '[["a", "b"]]'
+
+
+def test_parameter_keys_non_string_elements_not_masked() -> None:
+    args = {"parameter_keys": "[1, 2]"}
+    repair_tool_arguments("skyvern_code_block_lint", args)
+    assert args["parameter_keys"] == "[1, 2]"
+
+
+def test_parameter_keys_oversized_string_not_parsed() -> None:
+    # An unbounded attacker-controlled string is left unparsed (DoS guard).
+    huge = "[" + ",".join(["1"] * 40000) + "]"
+    args = {"parameter_keys": huge}
+    repair_tool_arguments("skyvern_code_block_lint", args)
+    assert args["parameter_keys"] == huge
+
+
+def test_parameter_keys_json_object_string_not_masked() -> None:
+    # A JSON-object-looking string is not a bare key; it must be left to error,
+    # not wrapped into a single phantom key. No real key starts with '{'.
+    args = {"parameter_keys": '{"a": 1}'}
+    repair_tool_arguments("skyvern_code_block_lint", args)
+    assert args["parameter_keys"] == '{"a": 1}'
+
+
+# --- mechanism (b): extract schema dict -> json string (SKY-12338) ---
+
+
+def test_extract_schema_object_serialized() -> None:
+    schema = {"type": "object", "properties": {"name": {"type": "string"}}}
+    args = {"prompt": "get names", "schema": schema}
+    repair_tool_arguments("skyvern_extract", args)
+    assert args["schema"] == json.dumps(schema)
+
+
+def test_extract_schema_string_untouched() -> None:
+    args = {"prompt": "x", "schema": '{"type":"object"}'}
+    repair_tool_arguments("skyvern_extract", args)
+    assert args["schema"] == '{"type":"object"}'
+
+
+def test_extract_schema_list_not_masked() -> None:
+    # A JSON *array* is not a valid schema object; do not serialize it past the
+    # boundary — leave it so pydantic still rejects the non-string value.
+    schema_list = [{"type": "object"}]
+    args = {"prompt": "x", "schema": schema_list}
+    repair_tool_arguments("skyvern_extract", args)
+    assert args["schema"] == schema_list
+
+
+def test_extract_schema_oversized_dict_not_serialized() -> None:
+    # An unbounded dict is left to error rather than serialized into an
+    # unbounded string that crosses the boundary.
+    big = {f"k{i}": "v" for i in range(20000)}
+    args = {"prompt": "x", "schema": big}
+    repair_tool_arguments("skyvern_extract", args)
+    assert args["schema"] is big
+
+
+# --- mechanism (b): block_json alias for validate (SKY-11133) ---
+
+
+def test_block_validate_block_alias_promoted() -> None:
+    args = {"block": '{"block_type":"navigation"}'}
+    repair_tool_arguments("skyvern_block_validate", args)
+    assert "block" not in args
+    assert args["block_json"] == '{"block_type":"navigation"}'
+
+
+def test_block_validate_dict_alias_serialized() -> None:
+    definition = {"block_type": "navigation", "label": "x"}
+    args = {"definition": definition}
+    repair_tool_arguments("skyvern_block_validate", args)
+    assert args["block_json"] == json.dumps(definition)
+    assert "definition" not in args
+
+
+def test_block_validate_identical_aliases_promoted() -> None:
+    # One payload under two names is unambiguous — promote it.
+    args = {"block": '{"x":1}', "definition": '{"x":1}'}
+    repair_tool_arguments("skyvern_block_validate", args)
+    assert args == {"block_json": '{"x":1}'}
+
+
+def test_block_validate_distinct_alias_alongside_block_json_left_to_error() -> None:
+    # A distinct alias next to a present block_json is ambiguous; it must NOT be
+    # silently dropped (that discards a payload). Leave both to error.
+    args = {"block_json": '{"a":1}', "block": '{"b":2}'}
+    repair_tool_arguments("skyvern_block_validate", args)
+    assert args == {"block_json": '{"a":1}', "block": '{"b":2}'}
+
+
+def test_block_validate_conflicting_distinct_aliases_left_to_error() -> None:
+    # Two distinct payloads under different aliases — do not first-wins-pick one.
+    args = {"block": '{"a":1}', "definition": '{"b":2}'}
+    repair_tool_arguments("skyvern_block_validate", args)
+    assert args == {"block": '{"a":1}', "definition": '{"b":2}'}
+
+
+def test_block_validate_non_string_canonical_not_overwritten() -> None:
+    # A malformed non-string block_json must error, not be silently overwritten
+    # by an alias.
+    args = {"block_json": 7, "block": '{"x":1}'}
+    repair_tool_arguments("skyvern_block_validate", args)
+    assert args == {"block_json": 7, "block": '{"x":1}'}
+
+
+def test_block_validate_non_promotable_alias_left_to_error() -> None:
+    # A non-string/non-dict alias value is malformed; leave it to error.
+    args = {"block": 7}
+    repair_tool_arguments("skyvern_block_validate", args)
+    assert args == {"block": 7}
+
+
+def test_copilot_prehook_covers_every_middleware_block_alias_error() -> None:
+    # INVARIANT: on the copilot path the validate_block pre-hook
+    # (_normalize_block_json_alias) strips ALL block aliases before this
+    # middleware runs, so the (stricter) middleware is a no-op and can never
+    # newly error a copilot call that the pre-hook previously passed. This holds
+    # only while the two _BLOCK_JSON_ALIASES tuples stay identical — asserted
+    # here so a future resync/divergence that re-weakens the remote boundary
+    # fails loudly.
+    from skyvern.cli.mcp_tools.arg_repair import _BLOCK_JSON_ALIASES as MW_ALIASES
+    from skyvern.forge.sdk.copilot.tools.mcp_hooks import _BLOCK_JSON_ALIASES as PREHOOK_ALIASES
+    from skyvern.forge.sdk.copilot.tools.mcp_hooks import _normalize_block_json_alias
+
+    assert PREHOOK_ALIASES == MW_ALIASES
+
+    for case in (
+        {"block": '{"a":1}', "definition": '{"b":2}'},  # conflicting distinct
+        {"block_json": '{"a":1}', "block": '{"b":2}'},  # distinct alongside canonical
+        {"block_json": 7, "block": '{"x":1}'},  # non-string canonical
+        {"block": 7},  # non-promotable alias
+        {"block": '{"x":1}', "definition": '{"x":1}'},  # identical across names
+    ):
+        params = dict(case)
+        _normalize_block_json_alias(params)  # copilot pre-hook runs first
+        assert not any(alias in params for alias in MW_ALIASES), case
+        before = dict(params)
+        repair_tool_arguments("skyvern_block_validate", params)  # then the middleware
+        assert params == before, case  # middleware is a no-op on the copilot path
+
+
+# --- deliberately NOT masked: wrong-tool block_schema (SKY-12140 / SKY-12141) ---
+
+
+def test_block_schema_definition_arg_is_not_coerced() -> None:
+    # A full block definition sent to block_schema is a wrong-tool call (the
+    # model meant block_validate). It must be left untouched so it still errors.
+    args = {"block_json": '{"block_type":"navigation","label":"x"}'}
+    repair_tool_arguments("skyvern_block_schema", args)
+    assert args == {"block_json": '{"block_type":"navigation","label":"x"}'}
+
+
+# --- boundary integration: session-free tools validate after repair ---
+
+
+@pytest.mark.asyncio
+async def test_block_validate_block_alias_validates_at_boundary() -> None:
+    block = {
+        "block_type": "navigation",
+        "label": "test",
+        "url": "https://example.com",
+        "navigation_goal": "do something",
+    }
+    res = await _call("skyvern_block_validate", {"block": json.dumps(block)})
+    assert res.is_error is False
+    assert res.structured_content["data"]["valid"] is True
+
+
+@pytest.mark.asyncio
+async def test_parameter_keys_string_lints_at_boundary() -> None:
+    res = await _call("skyvern_code_block_lint", {"code": "value = 1\n", "parameter_keys": '["value"]'})
+    assert res.is_error is False
+
+
+@pytest.mark.asyncio
+async def test_block_schema_wrong_tool_payload_still_errors_at_boundary() -> None:
+    # SKY-12140 / SKY-12141: a full definition to block_schema must not be masked.
+    res = await _call("skyvern_block_schema", {"block_json": '{"block_type":"navigation"}'})
     assert res.is_error is True
